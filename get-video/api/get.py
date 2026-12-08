@@ -7,6 +7,8 @@ Get Video - finds the direct video address for a Pinterest / Instagram / YouTube
 
 Optional env vars (set in Vercel > Project > Settings > Environment Variables):
   ACCESS_KEY          if set, every request must include &key=<ACCESS_KEY>
+  PROXY_URL           optional residential proxy, http://user:pass@host:port -
+                      makes requests look like they come from a normal home connection
   INSTAGRAM_COOKIES   contents of a cookies.txt (Netscape format) from a logged-in
                       Instagram browser session - helps when Instagram blocks requests
 """
@@ -75,6 +77,60 @@ def cookie_file():
     return path
 
 
+def url_works(u):
+    """Quick check that a video address really exists."""
+    try:
+        req = urllib.request.Request(u, headers={"User-Agent": UA, "Range": "bytes=0-0"})
+        with urllib.request.urlopen(req, timeout=8) as r:
+            return r.status in (200, 206)
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def pinterest_mp4_from_hls(info):
+    """Pinterest often only lists a streaming playlist (.m3u8), but keeps a
+    plain .mp4 copy at a matching address. Build those addresses and test them."""
+    playlists = []
+    for f in info.get("formats") or []:
+        for key in ("manifest_url", "url"):
+            u = f.get(key) or ""
+            if ".m3u8" in u and u not in playlists:
+                playlists.append(u)
+    candidates = []
+    for u in playlists:
+        base = re.sub(r"_\d+w\.m3u8$", ".m3u8", u.split("?")[0])
+        if "/hls/" not in base:
+            continue
+        for folder in ("720p", "expMp4", "540p", "480p", "360p"):
+            mp4 = base.replace("/hls/", f"/{folder}/").replace(".m3u8", ".mp4")
+            stem = mp4[:-4]
+            for c in (mp4, stem + "_720w.mp4", stem + "_t3.mp4", stem + "_t2.mp4",
+                      stem + "_t1.mp4", stem + "_t4.mp4", stem + "_t5.mp4"):
+                for c2 in (c, c.replace("/iht/", "/mc/")):
+                    if c2 not in candidates:
+                        candidates.append(c2)
+    if not candidates:
+        return None
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(max_workers=16) as pool:
+        results = list(pool.map(url_works, candidates[:80]))
+    for c, ok in zip(candidates, results):
+        if ok:
+            return c
+    return None
+
+
+def best_image(info):
+    """Largest picture in the pin, preferring Pinterest's original upload."""
+    thumbs = [t for t in (info.get("thumbnails") or []) if t.get("url")]
+    if not thumbs:
+        return info.get("thumbnail")
+    for t in thumbs:
+        if "/originals/" in t["url"]:
+            return t["url"]
+    return max(thumbs, key=lambda t: (t.get("width") or 0) * (t.get("height") or 0))["url"]
+
+
 def find_video(url):
     opts = {
         "quiet": True,
@@ -86,12 +142,36 @@ def find_video(url):
         "socket_timeout": 15,
         "http_headers": {"User-Agent": UA},
     }
+    proxy = os.environ.get("PROXY_URL")
+    if proxy:  # e.g. http://user:pass@host:port from a residential proxy service
+        opts["proxy"] = proxy
     cookies = cookie_file()
     if cookies and "instagram.com" in url:
         opts["cookiefile"] = cookies
 
     with yt_dlp.YoutubeDL(opts) as ydl:
-        info = ydl.extract_info(url, download=False)
+        try:
+            info = ydl.extract_info(url, download=False)
+        except yt_dlp.utils.DownloadError as e:
+            msg = str(e).lower()
+            if "pinterest" not in msg or not (
+                "format is not available" in msg or "no video formats" in msg
+            ):
+                raise
+            raw = ydl.extract_info(url, download=False, process=False)
+            if raw.get("entries"):
+                raw = next((x for x in raw["entries"] if x), raw)
+            base = {"title": raw.get("title") or "pin", "thumbnail": raw.get("thumbnail"),
+                    "platform": "Pinterest"}
+            if "no video formats" in msg:  # photo pin - save the full-size picture
+                image = best_image(raw)
+                if image:
+                    return {**base, "url": image, "ext": image.rsplit(".", 1)[-1][:4] or "jpg"}
+                raise ValueError("Couldn't find a video or picture in this pin.")
+            mp4 = pinterest_mp4_from_hls(raw)
+            if mp4:
+                return {**base, "url": mp4, "ext": "mp4"}
+            raise ValueError("This Pinterest video only comes as a stream (no MP4 copy found).")
 
     if info.get("entries"):  # carousel / playlist - take the first video
         info = next((e for e in info["entries"] if e), info)
@@ -109,6 +189,9 @@ def find_video(url):
         "thumbnail": info.get("thumbnail"),
         "platform": info.get("extractor_key"),
     }
+
+
+VERSION = "5"
 
 
 def friendly_error(msg):
@@ -162,6 +245,8 @@ class handler(BaseHTTPRequestHandler):
         if key and q.get("key", [""])[0] != key:
             return self._error(401, "Wrong or missing key.", redirect)
 
+        if "version" in q:
+            return self._send(200, json.dumps({"version": VERSION}))
         raw = q.get("url", [""])[0]
         link = pick_url(raw)
         if not link:
