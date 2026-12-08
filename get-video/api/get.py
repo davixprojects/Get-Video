@@ -12,7 +12,7 @@ Optional env vars (set in Vercel > Project > Settings > Environment Variables):
 """
 
 from http.server import BaseHTTPRequestHandler
-from urllib.parse import urlparse, parse_qs
+from urllib.parse import urlparse, parse_qs, unquote
 import json
 import os
 import re
@@ -25,6 +25,10 @@ UA = (
     "AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1"
 )
 URL_RE = re.compile(r"https?://[^\s<>\"']+")
+BARE_RE = re.compile(
+    r"(?:www\.|[a-z]{2}\.)?(?:pin\.it|pinterest\.[a-z.]+|instagram\.com|youtu\.be|youtube\.com)/[^\s<>\"']+",
+    re.I,
+)
 
 # One file with both picture and sound, over plain https (no streaming playlists),
 # preferring mp4 so iPhone Photos accepts it.
@@ -38,9 +42,18 @@ FORMAT = (
 
 
 def pick_url(text):
-    """Share sheets sometimes send extra text around the link - pull out the link."""
-    m = URL_RE.search(text or "")
-    return m.group(0).rstrip(".,)") if m else None
+    """Pull the video link out of whatever was sent (handles double-encoded links)."""
+    text = text or ""
+    for _ in range(3):  # Shortcuts sometimes encodes the link twice
+        decoded = unquote(text)
+        if decoded == text:
+            break
+        text = decoded
+    m = URL_RE.search(text)
+    if m:
+        return m.group(0).rstrip(".,)")
+    m = BARE_RE.search(text)  # e.g. "pin.it/abc" with no https://
+    return "https://" + m.group(0).rstrip(".,)") if m else None
 
 
 def expand_short_link(url):
@@ -149,9 +162,11 @@ class handler(BaseHTTPRequestHandler):
         if key and q.get("key", [""])[0] != key:
             return self._error(401, "Wrong or missing key.", redirect)
 
-        link = pick_url(q.get("url", [""])[0])
+        raw = q.get("url", [""])[0]
+        link = pick_url(raw)
         if not link:
-            return self._error(400, "No link found. Share or paste a video link.", redirect)
+            got = raw.strip()[:120] or "nothing"
+            return self._error(400, f"No link found. The site received: {got}", redirect)
 
         try:
             link = expand_short_link(link)
