@@ -127,11 +127,22 @@ class handler(BaseHTTPRequestHandler):
         else:
             self._send(status, json.dumps({"error": msg}))
 
+    def _page(self):
+        here = os.path.dirname(os.path.abspath(__file__))
+        for path in (os.path.join(here, "..", "public", "index.html"), "public/index.html"):
+            if os.path.exists(path):
+                with open(path, "rb") as f:
+                    return self._send(200, f.read(), "text/html; charset=utf-8")
+        self._send(404, "Page not found", "text/plain")
+
     def do_OPTIONS(self):
         self._send(204, b"", extra={"Access-Control-Allow-Methods": "GET"})
 
     def do_GET(self):
-        q = parse_qs(urlparse(self.path).query)
+        parsed = urlparse(self.path)
+        if not parsed.path.startswith("/api/"):
+            return self._page()
+        q = parse_qs(parsed.query)
         redirect = q.get("redirect", ["0"])[0] in ("1", "true", "yes")
 
         key = os.environ.get("ACCESS_KEY")
@@ -152,3 +163,4 @@ class handler(BaseHTTPRequestHandler):
             self._send(302, b"", extra={"Location": result["url"]})
         else:
             self._send(200, json.dumps(result))
+

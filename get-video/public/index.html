@@ -1,0 +1,143 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Get Video">
+<meta name="theme-color" content="#0e0e10">
+<title>Get Video</title>
+<style>
+  :root { --bg:#0e0e10; --card:#18181b; --line:#2a2a2f; --text:#f4f4f5; --muted:#9a9aa3; --accent:#e4ff3a; --err:#ff6b6b; }
+  * { box-sizing:border-box; }
+  body { margin:0; min-height:100dvh; background:var(--bg); color:var(--text);
+         font:16px/1.5 -apple-system, BlinkMacSystemFont, "Inter", system-ui, sans-serif;
+         display:flex; justify-content:center; padding:max(24px, env(safe-area-inset-top)) 20px 40px; }
+  main { width:100%; max-width:440px; }
+  h1 { font-size:28px; font-weight:700; letter-spacing:-.02em; margin:8px 0 4px; }
+  .sub { color:var(--muted); margin:0 0 24px; font-size:15px; }
+  .field { display:flex; gap:8px; background:var(--card); border:1px solid var(--line); border-radius:14px; padding:6px; }
+  input { flex:1; min-width:0; background:transparent; border:0; color:var(--text); font-size:16px; padding:10px; outline:none; }
+  button { border:0; border-radius:10px; font:inherit; font-weight:600; cursor:pointer; }
+  .ghost { background:#26262b; color:var(--text); padding:0 14px; }
+  .primary { width:100%; margin-top:12px; background:var(--accent); color:#111; padding:15px; font-size:17px; border-radius:14px; }
+  .primary:disabled { opacity:.5; }
+  .msg { margin-top:14px; font-size:14px; color:var(--muted); min-height:20px; }
+  .msg.err { color:var(--err); }
+  .result { margin-top:20px; background:var(--card); border:1px solid var(--line); border-radius:16px; overflow:hidden; display:none; }
+  .result.show { display:block; }
+  video { width:100%; max-height:60dvh; background:#000; display:block; }
+  .meta { padding:14px; }
+  .title { font-size:14px; color:var(--muted); margin:0 0 12px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .row { display:flex; gap:8px; }
+  .row button, .row a { flex:1; text-align:center; padding:13px; border-radius:12px; font-weight:600; text-decoration:none; font-size:15px; }
+  .save { background:var(--accent); color:#111; }
+  .open { background:#26262b; color:var(--text); }
+  .hint { color:var(--muted); font-size:13px; margin-top:28px; line-height:1.6; }
+  .key { display:none; margin-top:12px; }
+  .key.show { display:flex; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Get Video</h1>
+  <p class="sub">Pinterest, Instagram Reels, YouTube Shorts</p>
+
+  <div class="field">
+    <input id="link" type="url" inputmode="url" placeholder="Paste a link" autocomplete="off" autocapitalize="off" spellcheck="false">
+    <button class="ghost" id="paste" type="button">Paste</button>
+  </div>
+  <div class="field key" id="keyRow">
+    <input id="key" type="password" placeholder="Access key">
+  </div>
+  <button class="primary" id="go" type="button">Get video</button>
+  <div class="msg" id="msg"></div>
+
+  <section class="result" id="result">
+    <video id="video" controls playsinline></video>
+    <div class="meta">
+      <p class="title" id="title"></p>
+      <div class="row">
+        <button class="save" id="save" type="button">Save to Photos</button>
+        <a class="open" id="open" target="_blank" rel="noopener">Open video</a>
+      </div>
+    </div>
+  </section>
+
+  <p class="hint">Fastest on iPhone: share a video from the app and tap <b>Get Video</b> in the share sheet. It saves straight to Photos.</p>
+</main>
+
+<script>
+const $ = id => document.getElementById(id);
+const store = {
+  get(k) { try { return localStorage.getItem(k) || ''; } catch { return ''; } },
+  set(k, v) { try { localStorage.setItem(k, v); } catch {} }
+};
+let current = null;
+$('key').value = store.get('gv-key');
+if ($('key').value) $('keyRow').classList.add('show');
+
+function say(text, isErr) { $('msg').textContent = text; $('msg').classList.toggle('err', !!isErr); }
+
+$('paste').onclick = async () => {
+  try { $('link').value = await navigator.clipboard.readText(); go(); }
+  catch { say('Long-press the box and tap Paste instead.', true); }
+};
+$('link').addEventListener('keydown', e => { if (e.key === 'Enter') go(); });
+$('go').onclick = go;
+
+async function go() {
+  const link = $('link').value.trim();
+  if (!link) return say('Paste a link first.', true);
+  const key = $('key').value.trim();
+  if (key) store.set('gv-key', key);
+
+  $('go').disabled = true; $('result').classList.remove('show');
+  say('Finding the video…');
+  try {
+    const qs = new URLSearchParams({ url: link });
+    if (key) qs.set('key', key);
+    const res = await fetch('/api/get?' + qs);
+    const data = await res.json().catch(() => ({ error: 'Server error (' + res.status + ')' }));
+    if (res.status === 401) { $('keyRow').classList.add('show'); throw new Error('Enter your access key, then try again.'); }
+    if (!res.ok) throw new Error(data.error || 'Something went wrong.');
+    current = data;
+    $('video').src = data.url;
+    $('title').textContent = data.title;
+    $('open').href = data.url;
+    $('result').classList.add('show');
+    say('');
+  } catch (e) {
+    say(e.message, true);
+  } finally {
+    $('go').disabled = false;
+  }
+}
+
+$('save').onclick = async () => {
+  if (!current) return;
+  say('Downloading…');
+  try {
+    const blob = await (await fetch(current.url)).blob();
+    const name = (current.title || 'video').replace(/[^\w\- ]+/g, '').slice(0, 40).trim() || 'video';
+    const file = new File([blob], name + '.' + (current.ext || 'mp4'), { type: blob.type || 'video/mp4' });
+    if (navigator.canShare && navigator.canShare({ files: [file] })) {
+      await navigator.share({ files: [file] });
+      say('Tap "Save Video" in the menu to put it in Photos.');
+    } else {
+      const a = Object.assign(document.createElement('a'), { href: URL.createObjectURL(blob), download: file.name });
+      a.click();
+      say('Downloaded.');
+    }
+  } catch (e) {
+    if (e.name === 'AbortError') return say('');
+    window.open(current.url, '_blank');
+    say('Opened the video. Tap Share, then "Save Video".');
+  }
+};
+
+const shared = new URLSearchParams(location.search).get('url');
+if (shared) { $('link').value = shared; go(); }
+</script>
+</body>
+</html>
