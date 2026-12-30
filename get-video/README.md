@@ -2,42 +2,62 @@
 
 Share a Pinterest / Instagram Reel / YouTube Short link and it saves to iPhone Photos.
 
-- `index.html` is the paste-a-link page
-- `api/get.py` is the helper that finds the real video address (uses yt-dlp)
+- `public/index.html` is the paste-a-link page (`index.html` is a copy, keep both the same)
+- `api/get.py` runs on Vercel and finds the video (uses yt-dlp)
+- `home/server.py` is the optional home helper, needed for YouTube
 
-## 1. Put it on Vercel (on your Mac, one time)
+| | Vercel only | With the home helper |
+|---|---|---|
+| Pinterest | works | works |
+| Instagram | often blocked | falls back to your home connection |
+| YouTube Shorts | doesn't work | goes through your home connection |
 
-1. Unzip this folder.
-2. Open **Terminal** and type `cd `, then a space, then drag the `get-video` folder into the window. Press Enter.
-3. Run:
-   ```
-   npx vercel --prod
-   ```
-   Log in when it asks. Accept the default answers by pressing Enter each time.
-4. It prints your web address, something like `https://get-video-xxxx.vercel.app`. Open it on your phone to check the page loads.
+## 1. Put it on Vercel (one time)
 
-Optional, to stop strangers using it: in Vercel, go to Project > Settings > Environment Variables, add `ACCESS_KEY` with any password, then redeploy (`npx vercel --prod` again). Then add `&key=YOURPASSWORD` to the Shortcut address below.
+In a terminal, go to the `get-video` folder and run `npx vercel --prod`. Accept the default answers. It prints your web address.
+
+Then, to stop strangers using it: in Vercel, open Project > Settings > Environment Variables, add `ACCESS_KEY` with a long random password, and redeploy. Add `&key=YOURPASSWORD` to the Shortcut address below. The page asks for the key once and remembers it.
 
 ## 2. Make the "Get Video" Shortcut (on your iPhone, one time)
 
-1. Open **Shortcuts** and tap **+**. Name it **Get Video**.
-2. Tap the **(i)** / settings icon, turn on **Show in Share Sheet**, and set it to receive **URLs** and **Text**.
+1. Open **Shortcuts**, tap **+** and name it **Get Video**.
+2. Tap the **(i)**, turn on **Show in Share Sheet**, and set it to receive **URLs** and **Text**.
 3. Add these actions in order:
    1. **URL Encode**: encode **Shortcut Input**
-   2. **Get Contents of URL**: tap the URL field and type
-      `https://YOUR-SITE.vercel.app/api/get?redirect=1&url=`
-      then insert the **URL Encoded Text** variable at the end.
-   3. **Save to Photo Album**: album **Recents**
-   4. (optional) **Show Notification**: "Saved"
-4. Tap **Done**.
+   2. **Get Contents of URL**: `https://YOUR-SITE.vercel.app/api/get?url=` then the **URL Encoded Text** variable (then `&key=YOURPASSWORD` if you set one)
+   3. **Get Dictionary Value**: get **Value** for `url` in **Contents of URL**
+   4. **If** **Dictionary Value** **has any value**
+      - **Get Contents of URL**: the **Dictionary Value** from step 3
+      - **Save to Photo Album**: **Recents**
+   5. **Otherwise**
+      - **Get Dictionary Value**: get **Value** for `error` in the **first** Contents of URL
+      - **Show Alert**: that **Dictionary Value**
+   6. **End If**
 
-## 3. Use it
+The older Shortcut, which uses `redirect=1`, still works. It just can't show you a proper message when something fails.
 
-In Pinterest, Instagram or YouTube, tap **Share**, then **Get Video**. The first time, allow access to Photos. The video then lands in your gallery.
+## 3. Home helper, for YouTube (optional)
+
+Use a computer that's usually on. YouTube blocks data centres like Vercel, but not a normal home connection.
+
+1. Install [Python](https://www.python.org/downloads/) 3.12 or newer, [ffmpeg](https://ffmpeg.org/download.html) and [Tailscale](https://tailscale.com/download). Install Tailscale on your iPhone too, and sign in to the same account on both.
+2. In a terminal, in the `get-video` folder:
+   ```
+   pip install -U "yt-dlp[default,deno]"
+   python home/server.py
+   ```
+   Keep the window open. The first run writes a key to `home/access-key.txt`. Never upload that file.
+3. In a second terminal:
+   ```
+   tailscale serve --bg 8787
+   ```
+   It prints a private address like `https://my-pc.something.ts.net`. Only your own Tailscale devices can open it. Don't use `tailscale funnel`, which would make it public.
+4. In Vercel, set `ACCESS_KEY` to the key from step 2 and `HOME_URL` to the address from step 3, then redeploy.
 
 ## If something fails
 
-- **Pinterest**: should just work.
-- **Instagram**: sometimes blocked. Try again later, or add an `INSTAGRAM_COOKIES` environment variable (a cookies.txt exported from a logged-in browser).
-- **YouTube Shorts**: usually blocked on Vercel. It needs a small separate server.
-- If downloads start failing everywhere, redeploy (`npx vercel --prod`) to pick up the newest yt-dlp.
+- **YouTube**: check the computer is awake, the helper window is open, and Tailscale is connected on the phone.
+- **Instagram**: private posts won't work. `INSTAGRAM_COOKIES` exists, but it uses a real login and can get that account restricted, so don't use your main account.
+- **Everything at once**: the sites changed something. Redeploy on Vercel, and run the `pip install` line again on the home computer, to get the newest yt-dlp.
+
+Only save videos you have the right to save.
