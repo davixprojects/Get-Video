@@ -26,12 +26,14 @@
   .msg.err { color:var(--err); }
   .result { margin-top:20px; background:var(--card); border:1px solid var(--line); border-radius:16px; overflow:hidden; display:none; }
   .result.show { display:block; }
-  video { width:100%; max-height:60dvh; background:#000; display:block; }
+  [hidden] { display:none !important; }
+  video, .photo { width:100%; object-fit:contain; max-height:60dvh; background:#000; display:block; }
   .meta { padding:14px; }
   .title { font-size:14px; color:var(--muted); margin:0 0 12px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
   .row { display:flex; gap:8px; }
   .row button, .row a { flex:1; text-align:center; padding:13px; border-radius:12px; font-weight:600; text-decoration:none; font-size:15px; }
   .save { background:var(--accent); color:#111; }
+  .save:disabled { opacity:.5; }
   .open { background:#26262b; color:var(--text); }
   .hint { color:var(--muted); font-size:13px; margin-top:28px; line-height:1.6; }
   .key { display:none; margin-top:12px; }
@@ -44,22 +46,23 @@
   <p class="sub">Pinterest, Instagram Reels, YouTube Shorts</p>
 
   <div class="field">
-    <input id="link" type="url" inputmode="url" placeholder="Paste a link" autocomplete="off" autocapitalize="off" spellcheck="false">
+    <input id="link" type="url" inputmode="url" placeholder="Paste a link" aria-label="Video link" autocomplete="off" autocapitalize="off" spellcheck="false">
     <button class="ghost" id="paste" type="button">Paste</button>
   </div>
   <div class="field key" id="keyRow">
-    <input id="key" type="password" placeholder="Access key">
+    <input id="key" type="password" placeholder="Access key" aria-label="Access key">
   </div>
   <button class="primary" id="go" type="button">Get video</button>
-  <div class="msg" id="msg"></div>
+  <div class="msg" id="msg" role="status" aria-live="polite"></div>
 
   <section class="result" id="result">
-    <video id="video" controls playsinline></video>
+    <video id="video" controls playsinline hidden></video>
+    <img id="photo" class="photo" alt="" hidden>
     <div class="meta">
       <p class="title" id="title"></p>
       <div class="row">
         <button class="save" id="save" type="button">Save to Photos</button>
-        <a class="open" id="open" target="_blank" rel="noopener">Open video</a>
+        <a class="open" id="open" target="_blank" rel="noopener noreferrer">Open</a>
       </div>
     </div>
   </section>
@@ -73,7 +76,9 @@ const store = {
   get(k) { try { return localStorage.getItem(k) || ''; } catch { return ''; } },
   set(k, v) { try { localStorage.setItem(k, v); } catch {} }
 };
-let current = null;
+let ready = null;      // the downloaded file, waiting for the Save tap
+let blobUrl = '';
+let run = 0;           // goes up with each search, so an old download can't replace a new one
 $('key').value = store.get('gv-key');
 if ($('key').value) $('keyRow').classList.add('show');
 
@@ -91,48 +96,98 @@ async function go() {
   if (!link) return say('Paste a link first.', true);
   const key = $('key').value.trim();
   if (key) store.set('gv-key', key);
+  const headers = key ? { 'X-Access-Key': key } : {};
 
+  const mine = ++run;
+  ready = null;
+  if (blobUrl) { URL.revokeObjectURL(blobUrl); blobUrl = ''; }
+  $('video').hidden = $('photo').hidden = true;
+  $('video').removeAttribute('src'); $('photo').removeAttribute('src');
+  $('save').disabled = true;
   $('go').disabled = true; $('result').classList.remove('show');
   say('Finding the video…');
   try {
-    const qs = new URLSearchParams({ url: link });
-    if (key) qs.set('key', key);
-    const res = await fetch('/api/get?' + qs);
+    const res = await fetch('/api/get?' + new URLSearchParams({ url: link }), { headers });
     const data = await res.json().catch(() => ({ error: 'Server error (' + res.status + ')' }));
     if (res.status === 401) { $('keyRow').classList.add('show'); throw new Error('Enter your access key, then try again.'); }
     if (!res.ok) throw new Error(data.error || 'Something went wrong.');
-    current = data;
-    $('video').src = data.url;
     $('title').textContent = data.title;
     $('open').href = data.url;
     $('result').classList.add('show');
-    say('');
-  } catch (e) {
-    say(e.message, true);
-  } finally {
     $('go').disabled = false;
+
+    // Download now, so the Save tap can open the share menu straight away.
+    // iPhone only allows that right after a tap.
+    const progress = pct => { if (mine === run) say(pct === null ? 'Downloading…' : 'Downloading… ' + pct + '%'); };
+    progress(null);
+    const blob = await download(data, headers, progress);
+    if (mine !== run) return;
+    const photo = data.kind === 'image';
+    const name = (data.title || 'video').replace(/[^\w\- ]+/g, '').slice(0, 40).trim() || 'video';
+    ready = new File([blob], name + '.' + (data.ext || 'mp4'), { type: blob.type || (photo ? 'image/jpeg' : 'video/mp4') });
+    blobUrl = URL.createObjectURL(ready);
+    const view = $(photo ? 'photo' : 'video');
+    view.src = blobUrl; view.hidden = false;
+    $('save').disabled = false;
+    say('Ready. Tap Save to Photos.');
+  } catch (e) {
+    if (mine === run) say(e.message, true);
+  } finally {
+    if (mine === run) $('go').disabled = false;
   }
 }
 
+async function download(data, headers, progress) {
+  if (data.home) {
+    let res;
+    try { res = await fetch(data.url); }
+    catch { throw new Error("Can't reach your home computer. Check that it's on and Tailscale is connected on this phone."); }
+    if (!res.ok) throw new Error(await res.text());
+    return read(res, progress);
+  }
+  // Pinterest and Instagram don't let web pages read their files, so they come through our site in parts.
+  const parts = [];
+  let got = 0, total = 1, type = '';
+  while (got < total) {
+    const res = await fetch('/api/get?' + new URLSearchParams({ part: data.url, start: got }), { headers });
+    if (!res.ok) throw new Error("Couldn't download it here. Tap Open, then Share and Save.");
+    const buf = await res.arrayBuffer();
+    if (!buf.byteLength) throw new Error('The download stopped early. Try again.');
+    parts.push(buf);
+    got += buf.byteLength;
+    total = Number(res.headers.get('X-Total-Size')) || got;
+    type = res.headers.get('Content-Type') || type;
+    progress(Math.min(100, Math.round(got / total * 100)));
+  }
+  return new Blob(parts, { type });
+}
+
+async function read(res, progress) {
+  const total = Number(res.headers.get('Content-Length'));
+  if (!res.body || !total) return res.blob();
+  const reader = res.body.getReader(), parts = [];
+  let got = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    parts.push(value); got += value.length;
+    progress(Math.round(got / total * 100));
+  }
+  return new Blob(parts, { type: res.headers.get('Content-Type') || 'video/mp4' });
+}
+
 $('save').onclick = async () => {
-  if (!current) return;
-  say('Downloading…');
+  if (!ready) return;
   try {
-    const blob = await (await fetch(current.url)).blob();
-    const name = (current.title || 'video').replace(/[^\w\- ]+/g, '').slice(0, 40).trim() || 'video';
-    const file = new File([blob], name + '.' + (current.ext || 'mp4'), { type: blob.type || 'video/mp4' });
-    if (navigator.canShare && navigator.canShare({ files: [file] })) {
-      await navigator.share({ files: [file] });
-      say('Tap "Save Video" in the menu to put it in Photos.');
+    if (navigator.canShare && navigator.canShare({ files: [ready] })) {
+      await navigator.share({ files: [ready] });
+      say('Done. If you chose Save, it is in Photos.');
     } else {
-      const a = Object.assign(document.createElement('a'), { href: URL.createObjectURL(blob), download: file.name });
-      a.click();
+      Object.assign(document.createElement('a'), { href: blobUrl, download: ready.name }).click();
       say('Downloaded.');
     }
   } catch (e) {
-    if (e.name === 'AbortError') return say('');
-    window.open(current.url, '_blank');
-    say('Opened the video. Tap Share, then "Save Video".');
+    if (e.name !== 'AbortError') say("Couldn't open the share menu. Tap Save to Photos again.", true);
   }
 };
 
