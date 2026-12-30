@@ -1,23 +1,30 @@
 """
 Get Video - finds the direct video address for a Pinterest / Instagram / YouTube link.
 
-  GET /api/get?url=<link>               -> JSON { url, title, ext, thumbnail, platform }
+  GET /api/get?url=<link>               -> JSON { url, title, ext, thumbnail, platform, kind }
+                                           or JSON { error }
   GET /api/get?url=<link>&redirect=1    -> 302 redirect straight to the video file
-                                           (this is what the iPhone Shortcut uses)
+  GET /api/get?part=<file>&start=<n>    -> a slice of a Pinterest / Instagram file, for the
+                                           page (those sites don't let web pages read them)
 
 Optional env vars (set in Vercel > Project > Settings > Environment Variables):
-  ACCESS_KEY          if set, every request must include &key=<ACCESS_KEY>
-  PROXY_URL           optional residential proxy, http://user:pass@host:port -
-                      makes requests look like they come from a normal home connection
-  INSTAGRAM_COOKIES   contents of a cookies.txt (Netscape format) from a logged-in
-                      Instagram browser session - helps when Instagram blocks requests
+  ACCESS_KEY          if set, every request must include the key, either as
+                      &key=<ACCESS_KEY> or in an "X-Access-Key" header
+  HOME_URL            https address of the home helper (home/server.py). YouTube links,
+                      and Instagram links that get blocked, are handed over to it.
+                      Only used when ACCESS_KEY is set too.
+  PROXY_URL           optional residential proxy, http://user:pass@host:port
+  INSTAGRAM_COOKIES   cookies.txt contents from a logged-in Instagram browser session.
+                      Puts that account at risk - don't use your main account.
 """
 
 from http.server import BaseHTTPRequestHandler
-from urllib.parse import urlparse, parse_qs, unquote
+from urllib.parse import urlparse, parse_qs, unquote, urlencode
+import hmac
 import json
 import os
 import re
+import urllib.error
 import urllib.request
 
 import yt_dlp
@@ -34,13 +41,60 @@ BARE_RE = re.compile(
 
 # One file with both picture and sound, over plain https (no streaming playlists),
 # preferring mp4 so iPhone Photos accepts it.
+PLAIN = "[protocol^=http][protocol!*=dash]"
 FORMAT = (
-    "best[ext=mp4][protocol^=http][vcodec!=none][acodec!=none]"
-    "/best[protocol^=http][vcodec!=none][acodec!=none]"
-    "/best[ext=mp4][protocol^=http]"
-    "/best[protocol^=http]"
-    "/best"
+    f"best[ext=mp4]{PLAIN}[vcodec!=none][acodec!=none]"
+    f"/best{PLAIN}[vcodec!=none][acodec!=none]"
+    f"/best[ext=mp4]{PLAIN}"
+    f"/best{PLAIN}"
 )
+
+# File servers the page may read through this site.
+FILE_HOSTS = ("pinimg.com", "cdninstagram.com", "fbcdn.net")
+PART_SIZE = 3 * 1024 * 1024  # Vercel refuses replies over 4.5 MB
+
+
+class UserError(Exception):
+    """A problem whose message is written for the person using the site."""
+
+
+def host_in(url, domains):
+    """True if the address is https/http on one of these domains or a subdomain."""
+    try:
+        p = urlparse(url)
+        host = (p.hostname or "").lower()
+    except ValueError:
+        return False
+    return p.scheme in ("http", "https") and any(
+        host == d or host.endswith("." + d) for d in domains
+    )
+
+
+def platform_of(url):
+    """Pinterest / Instagram / YouTube, or None for anything else."""
+    if host_in(url, ("youtube.com", "youtu.be")):
+        return "YouTube"
+    if host_in(url, ("instagram.com",)):
+        return "Instagram"
+    try:
+        host = (urlparse(url).hostname or "").lower()
+    except ValueError:
+        return None
+    if host == "pin.it" or re.fullmatch(
+        r"(?:[a-z0-9-]+\.)?pinterest\.(?:com(?:\.[a-z]{2})?|co\.[a-z]{2}|[a-z]{2})", host
+    ):
+        return "Pinterest"
+    return None
+
+
+def clean_link(url):
+    """Drop tracking codes (?igsh=..., ?utm_source=..., ?si=...) that can show who shared it."""
+    p = urlparse(url)
+    query = ""
+    if platform_of(url) == "YouTube":
+        v = parse_qs(p.query).get("v")
+        query = urlencode({"v": v[0]}) if v else ""
+    return p._replace(scheme="https", query=query, fragment="").geturl()
 
 
 def pick_url(text):
@@ -60,11 +114,24 @@ def pick_url(text):
 
 def expand_short_link(url):
     """pin.it/xxxx short links -> full pinterest.com/pin/... link."""
-    if urlparse(url).netloc.lower().endswith("pin.it"):
+    if (urlparse(url).hostname or "").lower() == "pin.it":
         req = urllib.request.Request(url, headers={"User-Agent": UA})
         with urllib.request.urlopen(req, timeout=10) as r:
-            return r.geturl()
+            url = r.geturl()
+        if platform_of(url) != "Pinterest":
+            raise UserError("That short link doesn't lead to a Pinterest pin.")
     return url
+
+
+def prepare_link(text):
+    """Turn whatever was shared into a clean, supported link."""
+    link = pick_url(text)
+    if not link:
+        got = (text or "").strip()[:120] or "nothing"
+        raise UserError(f"No link found. The site received: {got}")
+    if not platform_of(link):
+        raise UserError("That link isn't supported. Use a Pinterest, Instagram or YouTube link.")
+    return clean_link(expand_short_link(clean_link(link)))
 
 
 def cookie_file():
@@ -146,7 +213,7 @@ def find_video(url):
     if proxy:  # e.g. http://user:pass@host:port from a residential proxy service
         opts["proxy"] = proxy
     cookies = cookie_file()
-    if cookies and "instagram.com" in url:
+    if cookies and platform_of(url) == "Instagram":
         opts["cookiefile"] = cookies
 
     with yt_dlp.YoutubeDL(opts) as ydl:
@@ -162,16 +229,17 @@ def find_video(url):
             if raw.get("entries"):
                 raw = next((x for x in raw["entries"] if x), raw)
             base = {"title": raw.get("title") or "pin", "thumbnail": raw.get("thumbnail"),
-                    "platform": "Pinterest"}
+                    "platform": "Pinterest", "kind": "video"}
             if "no video formats" in msg:  # photo pin - save the full-size picture
                 image = best_image(raw)
                 if image:
-                    return {**base, "url": image, "ext": image.rsplit(".", 1)[-1][:4] or "jpg"}
-                raise ValueError("Couldn't find a video or picture in this pin.")
+                    ext = os.path.splitext(urlparse(image).path)[1].lstrip(".").lower()
+                    return {**base, "url": image, "ext": ext or "jpg", "kind": "image"}
+                raise UserError("Couldn't find a video or picture in this pin.")
             mp4 = pinterest_mp4_from_hls(raw)
             if mp4:
                 return {**base, "url": mp4, "ext": "mp4"}
-            raise ValueError("This Pinterest video only comes as a stream (no MP4 copy found).")
+            raise UserError("This Pinterest video only comes as a stream (no MP4 copy found).")
 
     if info.get("entries"):  # carousel / playlist - take the first video
         info = next((e for e in info["entries"] if e), info)
@@ -180,7 +248,7 @@ def find_video(url):
     if not video_url and info.get("requested_formats"):
         video_url = info["requested_formats"][0].get("url")
     if not video_url:
-        raise ValueError("Found the post, but no downloadable video in it.")
+        raise UserError("Found the post, but no downloadable video in it.")
 
     return {
         "url": video_url,
@@ -188,21 +256,85 @@ def find_video(url):
         "ext": info.get("ext") or "mp4",
         "thumbnail": info.get("thumbnail"),
         "platform": info.get("extractor_key"),
+        "kind": "video",
     }
 
 
-VERSION = "5"
+VERSION = "6"
 
 
-def friendly_error(msg):
-    m = msg.lower()
+def friendly_error(e):
+    if isinstance(e, UserError):
+        return str(e)
+    m = str(e).lower()
     if "youtube" in m and ("bot" in m or "sign in" in m):
-        return "YouTube blocked the server. Shorts need the extra server we talked about."
-    if "instagram" in m and ("login" in m or "rate" in m or "cookies" in m):
-        return "Instagram blocked the request. Try again in a bit, or add INSTAGRAM_COOKIES."
+        return "YouTube asked for a sign-in. Try again later."
+    if "instagram" in m and any(w in m for w in ("login", "rate", "cookies", "empty media")):
+        return "Instagram blocked the request. Try again later, or use the home helper."
+    if "format is not available" in m:
+        return "Found the post, but it has no video file that can be saved."
     if "unsupported url" in m:
         return "That link isn't supported. Use a Pinterest, Instagram or YouTube link."
-    return msg.replace("ERROR: ", "")[:300]
+    return str(e).replace("ERROR: ", "")[:300]
+
+
+def home_result(link, platform):
+    """Hand a link over to the home helper, or None if there isn't one."""
+    home = os.environ.get("HOME_URL", "").strip().rstrip("/")
+    key = os.environ.get("ACCESS_KEY")
+    if not (home and key):
+        return None
+    # The caller has already proved it knows the key, so it's fine to include it.
+    query = urlencode({"redirect": "1", "url": link, "key": key})
+    return {"url": f"{home}/api/get?{query}", "title": f"{platform} video", "ext": "mp4",
+            "thumbnail": None, "platform": platform, "kind": "video", "home": True}
+
+
+def find_any(link):
+    platform = platform_of(link)
+    if platform == "YouTube":
+        # YouTube blocks data centres and ties each file to whoever asked for it,
+        # so the phone could never open an address found here.
+        home = home_result(link, platform)
+        if not home:
+            raise UserError("YouTube only works through the home helper. See the README to set it up.")
+        return home
+    try:
+        return find_video(link)
+    except Exception:
+        home = home_result(link, platform) if platform == "Instagram" else None
+        if not home:
+            raise
+        return home
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+def fetch_part(url, start):
+    """Read one slice of a Pinterest / Instagram file. Returns (bytes, total size, type)."""
+    if not (url.startswith("https://") and host_in(url, FILE_HOSTS)):
+        raise UserError("That file can't be opened through this site.")
+    req = urllib.request.Request(url, headers={
+        "User-Agent": UA, "Range": f"bytes={start}-{start + PART_SIZE - 1}"})
+    with urllib.request.build_opener(NoRedirect).open(req, timeout=20) as r:
+        ctype = r.headers.get("Content-Type", "")
+        if not ctype.startswith(("video/", "image/")):
+            raise UserError("That file isn't a video or picture.")
+        m = re.search(r"/(\d+)$", r.headers.get("Content-Range", ""))
+        if r.status == 206 and m:
+            return r.read(PART_SIZE), int(m.group(1)), ctype
+        data = r.read(PART_SIZE + 1)  # server ignored the range, so this is the whole file
+        if start or len(data) > PART_SIZE:
+            raise UserError("That file can't be downloaded in parts.")
+        return data, len(data), ctype
+
+
+def key_ok(given):
+    key = os.environ.get("ACCESS_KEY")
+    return not key or hmac.compare_digest(given.encode(), key.encode())
 
 
 class handler(BaseHTTPRequestHandler):
@@ -210,8 +342,9 @@ class handler(BaseHTTPRequestHandler):
         data = body if isinstance(body, bytes) else body.encode()
         self.send_response(status)
         self.send_header("Content-Type", ctype)
-        self.send_header("Access-Control-Allow-Origin", "*")
         self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Referrer-Policy", "no-referrer")
         for k, v in (extra or {}).items():
             self.send_header(k, v)
         self.end_headers()
@@ -231,9 +364,6 @@ class handler(BaseHTTPRequestHandler):
                     return self._send(200, f.read(), "text/html; charset=utf-8")
         self._send(404, "Page not found", "text/plain")
 
-    def do_OPTIONS(self):
-        self._send(204, b"", extra={"Access-Control-Allow-Methods": "GET"})
-
     def do_GET(self):
         parsed = urlparse(self.path)
         if not parsed.path.startswith("/api/"):
@@ -241,26 +371,22 @@ class handler(BaseHTTPRequestHandler):
         q = parse_qs(parsed.query)
         redirect = q.get("redirect", ["0"])[0] in ("1", "true", "yes")
 
-        key = os.environ.get("ACCESS_KEY")
-        if key and q.get("key", [""])[0] != key:
+        if not key_ok(self.headers.get("X-Access-Key") or q.get("key", [""])[0]):
             return self._error(401, "Wrong or missing key.", redirect)
 
         if "version" in q:
             return self._send(200, json.dumps({"version": VERSION}))
-        raw = q.get("url", [""])[0]
-        link = pick_url(raw)
-        if not link:
-            got = raw.strip()[:120] or "nothing"
-            return self._error(400, f"No link found. The site received: {got}", redirect)
 
         try:
-            link = expand_short_link(link)
-            result = find_video(link)
+            if "part" in q:
+                start = q.get("start", ["0"])[0]
+                data, total, ctype = fetch_part(q["part"][0], int(start) if start.isdigit() else 0)
+                return self._send(200, data, ctype, {"X-Total-Size": str(total)})
+            result = find_any(prepare_link(q.get("url", [""])[0]))
         except Exception as e:  # noqa: BLE001
-            return self._error(422, friendly_error(str(e)), redirect)
+            return self._error(422, friendly_error(e), redirect)
 
         if redirect:
             self._send(302, b"", extra={"Location": result["url"]})
         else:
             self._send(200, json.dumps(result))
-
